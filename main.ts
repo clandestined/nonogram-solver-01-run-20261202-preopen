@@ -484,7 +484,13 @@ const BP_MSG_CLAMP = 10;
 const BP_MU_CLAMP = 30;
 const BP_WARMUP_ITERS = 25;
 const BP_REFRESH_ITERS = 3;
-const BP_RESIDUAL_MAX = 200;
+const BP_RESIDUAL_MAX = 250;
+// T3 round 2, fix 3: the residual is probed (and DFS'd) slightly above 200
+// cells, because decimation stops just short of it on the hard large
+// puzzles (practice/i008 schedule 4 stopped at 226 unknown, set5/i008 at
+// 205) and those residuals were discarded unprobed. 250 covers them with
+// headroom; the probe on a 250-cell residual is still cheap (~15k work)
+// and the DFS keeps its half-of-remaining reserve for the next schedule.
 // Never commit a cell below this |belief|: measured accuracy vs the planted
 // solution is ~100% for |belief| >= 10 and 99.5% for 6-10, but only 57-86%
 // for |belief| < 6. Committing a low-confidence cell that is wrong poisons
@@ -857,6 +863,49 @@ function bpGuidedDfs(
   return { solution: null, work };
 }
 
+/**
+ * One BP schedule: decimate, then probe the residual and DFS on it.
+ * `decimateCap` bounds the decimation; `probeBudget` is the total work
+ * available for the residual probe + DFS (the probe may use it all, DFS
+ * gets at most half of what is left after the probe). Returns the solved
+ * grid, or the input grid unchanged when this schedule does not solve.
+ */
+function bpOneSchedule(
+  puzzle: Puzzle,
+  grid: Int8Array,
+  decimateCap: number,
+  probeBudget: number,
+  schedule: BpSchedule,
+): { grid: Int8Array; solved: boolean; work: number } {
+  let work = 0;
+  const res = bpDecimate(puzzle, grid, decimateCap, schedule);
+  work += res.work;
+  if (res.status === 'solved') return { grid: res.grid, solved: true, work };
+  if (res.status === 'contradiction') return { grid, solved: false, work };
+  if (res.unknown > 0 && res.unknown <= BP_RESIDUAL_MAX) {
+    // Probe the residual first: on ~150 ambiguous cells it is cheap and
+    // far stronger than branching (it tries every cell both ways), while
+    // a full-grid probe on the whole puzzle is what burned the budget.
+    const pg = res.grid.slice();
+    // The probe gets at most half the remaining budget: the other half is
+    // reserved for the DFS and for the next restart schedule (T3 round 2,
+    // fix 3). A residual probe costs ~15k work, so the cap does not bind
+    // in the normal case; it only stops a runaway probe from starving
+    // the restart.
+    const pr = probe(puzzle, pg, Math.floor((probeBudget - work) / 2));
+    work += pr.work;
+    if (pr.status === 'solved') return { grid: pg, solved: true, work };
+    if (pr.status === 'contradiction') return { grid, solved: false, work };
+    // DFS gets at most half the remaining budget: a failed DFS must not
+    // starve the other restart schedules.
+    const dfsBudget = Math.floor((probeBudget - work) / 2);
+    const d = bpGuidedDfs(puzzle, pg, dfsBudget, res.belief, 0);
+    work += d.work;
+    if (d.solution) return { grid: d.solution, solved: true, work };
+  }
+  return { grid, solved: false, work };
+}
+
 /** BP path for a stuck puzzle: restart schedules, then DFS on the residual. */
 function solveWithBp(
   puzzle: Puzzle,
@@ -868,26 +917,9 @@ function solveWithBp(
   for (let s = 0; s < n; s++) {
     if (work >= budget) break;
     const cap = Math.floor((budget - work) / (n - s));
-    const res = bpDecimate(puzzle, grid, cap, BP_SCHEDULES[s]);
-    work += res.work;
-    if (res.status === 'solved') return { grid: res.grid, solved: true, work };
-    if (res.status === 'contradiction') continue;
-    if (res.unknown > 0 && res.unknown <= BP_RESIDUAL_MAX) {
-      // Probe the residual first: on ~150 ambiguous cells it is cheap and
-      // far stronger than branching (it tries every cell both ways), while
-      // a full-grid probe on the whole puzzle is what burned the budget.
-      const pg = res.grid.slice();
-      const pr = probe(puzzle, pg, budget - work);
-      work += pr.work;
-      if (pr.status === 'solved') return { grid: pg, solved: true, work };
-      if (pr.status === 'contradiction') continue;
-      // DFS gets at most half the remaining budget: a failed DFS must not
-      // starve the other restart schedules.
-      const dfsBudget = Math.floor((budget - work) / 2);
-      const d = bpGuidedDfs(puzzle, pg, dfsBudget, res.belief, 0);
-      work += d.work;
-      if (d.solution) return { grid: d.solution, solved: true, work };
-    }
+    const r = bpOneSchedule(puzzle, grid, cap, budget - work, BP_SCHEDULES[s]);
+    work += r.work;
+    if (r.solved) return { grid: r.grid, solved: true, work };
   }
   return { grid, solved: false, work };
 }
@@ -913,7 +945,19 @@ function solvePuzzle(puzzle: Puzzle, budget: number): { grid: Int8Array; solved:
     return { grid, solved: false, work };
   }
   if (cells <= 2600) {
-    // Medium: probe + DFS first (usually solves); BP as a fallback.
+    // Medium: BP first (T3 round 2). BP right after propagation solves
+    // set2/i005 in 20,140 work and set3/i006 in 20,636, inside the 120k
+    // budget; probe+DFS first burns the whole budget before BP ever runs.
+    // One schedule (the default, damp 0.5) with a 30k cap covers the
+    // measured solves (~19k to reach the residual + ~1k probe/DFS) and
+    // leaves 90k for probe+DFS, which is enough for the heaviest
+    // probe+DFS medium solves measured (practice i005 72,895, set6 i006
+    // 68,614). A full 4-schedule BP retry runs on whatever is left.
+    const bpCap = 30000;
+    const b0 = bpOneSchedule(puzzle, grid, bpCap, bpCap, BP_SCHEDULES[0]);
+    work += b0.work;
+    if (b0.solved) return { grid: b0.grid, solved: true, work };
+    if (work >= budget) return { grid, solved: false, work };
     const rp = probe(puzzle, grid, budget - work);
     work += rp.work;
     if (rp.status === 'solved') return { grid, solved: true, work };
