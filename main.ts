@@ -1050,10 +1050,11 @@ function solveWithBp(
   puzzle: Puzzle,
   grid: Int8Array,
   budget: number,
+  startIdx = 0,
 ): { grid: Int8Array; solved: boolean; work: number } {
   let work = 0;
   const n = BP_SCHEDULES.length;
-  for (let s = 0; s < n; s++) {
+  for (let s = startIdx; s < n; s++) {
     if (work >= budget) break;
     const cap = Math.floor((budget - work) / (n - s));
     const r = bpOneSchedule(puzzle, grid, cap, budget - work, BP_SCHEDULES[s]);
@@ -1085,17 +1086,17 @@ function solvePuzzle(puzzle: Puzzle, budget: number): { grid: Int8Array; solved:
   }
   if (cells <= 2600) {
     // Medium: two BP schedules first (T3 round 3). Each gets decCap=45k
-    // and a 30k residual budget; the 30k cliff that killed set8/i005
-    // (it needs ~31k of BP work) is gone, and the second schedule is a
+    // and a 75k residual budget (T3 round 4: the 30k cliff killed
+    // set8/i005, which needs ~31k of BP work). The second schedule is a
     // different rest point instead of a repeat. Probe+DFS afterwards is
     // capped at 80k combined so the remaining BP schedules stay
     // reachable (an uncapped DFS used to eat the whole budget and leave
     // solveWithBp dead code). Total medium budget ~200k.
-    const b0 = bpOneSchedule(puzzle, grid, 45000, 30000, BP_SCHEDULES[0]);
+    const b0 = bpOneSchedule(puzzle, grid, 45000, 75000, BP_SCHEDULES[0]);
     work += b0.work;
     if (b0.solved) return { grid: b0.grid, solved: true, work };
     if (work >= budget) return { grid, solved: false, work };
-    const b1 = bpOneSchedule(puzzle, grid, 45000, 30000, BP_SCHEDULES[1]);
+    const b1 = bpOneSchedule(puzzle, grid, 45000, 75000, BP_SCHEDULES[1]);
     work += b1.work;
     if (b1.solved) return { grid: b1.grid, solved: true, work };
     if (work >= budget) return { grid, solved: false, work };
@@ -1111,7 +1112,7 @@ function solvePuzzle(puzzle: Puzzle, budget: number): { grid: Int8Array; solved:
       if (res.solution) return { grid: res.solution, solved: true, work };
     }
     if (work >= budget) return { grid, solved: false, work };
-    const b = solveWithBp(puzzle, grid, budget - work);
+    const b = solveWithBp(puzzle, grid, budget - work, 2);
     work += b.work;
     if (b.solved) return { grid: b.grid, solved: true, work };
     return { grid, solved: false, work };
@@ -1166,7 +1167,7 @@ let totalWork = 0;
 // Set-level work pool (T3 round 3): small and medium puzzles settle far
 // under budget, so their leftover work rolls over to the large puzzles
 // that need it instead of being thrown away. Each large puzzle gets its
-// base budget plus an equal share of the remaining pool, capped at 1M
+// base budget plus an equal share of the remaining pool, capped at 700k
 // per puzzle; the pool shrinks by the work actually spent, so the total
 // stays bounded and deterministic.
 const SET_BUDGET = 2200000;
@@ -1184,7 +1185,7 @@ for (let i = 0; i < puzzles.length; i++) {
     // anyway (the worst set drops from ~26s toward ~18s).
     budget = Math.min(700000, base + extra);
   }
-  if (budget > pool && pool > 0) budget = pool;
+  if (budget > pool) budget = pool;
   if (budget < 0) budget = 0;
   const res = solvePuzzle(puzzles[i].puzzle, budget);
   totalWork += res.work;
