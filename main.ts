@@ -484,29 +484,52 @@ const BP_MSG_CLAMP = 10;
 const BP_MU_CLAMP = 30;
 const BP_WARMUP_ITERS = 25;
 const BP_REFRESH_ITERS = 3;
-const BP_RESIDUAL_MAX = 250;
-// T3 round 2, fix 3: the residual is probed (and DFS'd) slightly above 200
-// cells, because decimation stops just short of it on the hard large
-// puzzles (practice/i008 schedule 4 stopped at 226 unknown, set5/i008 at
-// 205) and those residuals were discarded unprobed. 250 covers them with
-// headroom; the probe on a 250-cell residual is still cheap (~15k work)
-// and the DFS keeps its half-of-remaining reserve for the next schedule.
-// Never commit a cell below this |belief|: measured accuracy vs the planted
-// solution is ~100% for |belief| >= 10 and 99.5% for 6-10, but only 57-86%
-// for |belief| < 6. Committing a low-confidence cell that is wrong poisons
-// the puzzle (no immediate contradiction, but the residual becomes
-// unsatisfiable and DFS fails on every branch). When nothing is confident
-// enough, stop decimation and hand the residual to DFS.
-const BP_CONF_THRESHOLD = 10.0;
+const BP_RESIDUAL_MAX = 350;
+// T3 round 3, fix 3: the residual cap is 350 (was 250) so a decimation that
+// stops just short hands a solvable residual to probe+DFS instead of forcing
+// a poisoned commit. An early handoff fires when K===0 and unk<=600.
+// Never commit a cell below the schedule's |belief| threshold: measured
+// accuracy vs the planted solution is ~100% for |belief| >= 10 and 99.5%
+// for 6-10, but only 57-86% for |belief| < 6. Committing a low-confidence
+// cell that is wrong poisons the puzzle (no immediate contradiction, but
+// the residual becomes unsatisfiable and DFS fails on every branch). When
+// nothing is confident enough, stop decimation and hand the residual to DFS.
 
-type BpSchedule = { damp: number; batchCap: number; gamma: number };
+// T3 round 3: fractional BP (rho<1) breaks the 4-cycle echo chamber that
+// saturates wrong cells at |belief|=20 when rho=1.0. The schedules below
+// are deliberately diverse (rho, damp, sweep order, spreading, threshold,
+// deterministic noise/jitter) so different restarts explore different
+// decimation orders instead of all committing the same poisoned cells.
+type BpSchedule = {
+  damp: number; batchCap: number; gamma: number;
+  rho0: number; rho1: number; // fractional-BP factor, ramped rho0->rho1 over warmup
+  colFirst: boolean; spread: boolean; thresh: number;
+  initNoise: number; jitter: number; seed: number;
+};
 
 const BP_SCHEDULES: BpSchedule[] = [
-  { damp: 0.5, batchCap: 50, gamma: 0 },
-  { damp: 0.35, batchCap: 25, gamma: 0 },
-  { damp: 0.65, batchCap: 100, gamma: 0.002 },
-  { damp: 0.45, batchCap: 10, gamma: 0.004 },
+  { damp: 0.5,  batchCap: 50,  gamma: 0,     rho0: 1.0,  rho1: 1.0,  colFirst: false, spread: false, thresh: 10, initNoise: 0,    jitter: 0,   seed: 1 },
+  { damp: 0.5,  batchCap: 50,  gamma: 0,     rho0: 0.92, rho1: 0.92, colFirst: false, spread: true,  thresh: 10, initNoise: 0.2,  jitter: 0.5, seed: 2 },
+  { damp: 0.4,  batchCap: 25,  gamma: 0,     rho0: 0.95, rho1: 0.95, colFirst: true,  spread: true,  thresh: 12, initNoise: 0.3,  jitter: 0.5, seed: 3 },
+  { damp: 0.6,  batchCap: 100, gamma: 0.002, rho0: 0.85, rho1: 0.96, colFirst: false, spread: false, thresh: 10, initNoise: 0.2,  jitter: 1.0, seed: 4 },
+  { damp: 0.45, batchCap: 10,  gamma: 0.004, rho0: 0.88, rho1: 0.95, colFirst: true,  spread: true,  thresh: 14, initNoise: 0.4,  jitter: 0.5, seed: 5 },
+  { damp: 0.55, batchCap: 50,  gamma: 0.002, rho0: 0.90, rho1: 0.90, colFirst: false, spread: true,  thresh: 16, initNoise: 0.1,  jitter: 1.0, seed: 6 },
+  { damp: 0.35, batchCap: 25,  gamma: 0,     rho0: 0.95, rho1: 0.95, colFirst: true,  spread: false, thresh: 10, initNoise: 0.3,  jitter: 0,   seed: 7 },
+  { damp: 0.65, batchCap: 100, gamma: 0.004, rho0: 0.85, rho1: 0.85, colFirst: false, spread: true,  thresh: 12, initNoise: 0.2,  jitter: 0.5, seed: 8 },
 ];
+
+// Deterministic 32-bit integer hash (xmur3-style mixing) and a [0,1)
+// value from (seed, index). No Math.random, no clock: two runs agree.
+function hash32(x: number): number {
+  let h = (x ^ 0x9e3779b9) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h;
+}
+function hash01(seed: number, i: number): number {
+  return hash32((Math.imul(seed, 374761393) + Math.imul(i, 668265263)) | 0) / 4294967296;
+}
 
 // Scratch for the weighted line DP. Grown on demand like solveLine's.
 let bpCapL = 70;
@@ -515,7 +538,7 @@ let bpFwd = new Float64Array((bpCapK + 1) * (bpCapL + 1));
 let bpBwd = new Float64Array((bpCapK + 1) * (bpCapL + 2));
 let bpAF = new Float64Array(bpCapL);
 let bpAE = new Float64Array(bpCapL);
-let bpPrefAF = new Float64Array(bpCapL + 1);
+let bpPrefLogAF = new Float64Array(bpCapL + 1);
 let bpPrefAE = new Float64Array(bpCapL + 1);
 let bpSuffAE = new Float64Array(bpCapL + 1);
 let bpEmptyFixed = new Int32Array(bpCapL + 1);
@@ -533,7 +556,7 @@ function ensureBpScratch(L: number, k: number): void {
   bpBwd = new Float64Array((bpCapK + 1) * (bpCapL + 2));
   bpAF = new Float64Array(bpCapL);
   bpAE = new Float64Array(bpCapL);
-  bpPrefAF = new Float64Array(bpCapL + 1);
+  bpPrefLogAF = new Float64Array(bpCapL + 1);
   bpPrefAE = new Float64Array(bpCapL + 1);
   bpSuffAE = new Float64Array(bpCapL + 1);
   bpEmptyFixed = new Int32Array(bpCapL + 1);
@@ -570,7 +593,7 @@ function lineMessages(
   const k = clue.length;
   ensureBpScratch(L, k);
   bpEmptyFixed[0] = 0;
-  bpPrefAF[0] = 1;
+  bpPrefLogAF[0] = 0;
   bpPrefAE[0] = 1;
   for (let c = 0; c < L; c++) {
     if (line[c] === FILLED) {
@@ -590,7 +613,15 @@ function lineMessages(
       bpAE[c] = 2 * (1 - pF);
     }
     bpEmptyFixed[c + 1] = bpEmptyFixed[c] + (line[c] === EMPTY ? 1 : 0);
-    bpPrefAF[c + 1] = bpAF[c] > 0 ? bpPrefAF[c] * bpAF[c] : bpPrefAF[c];
+    // Log-domain prefix: the linear product over 70 cells underflows
+    // (bpPrefAF[70] = 4.29e-286 at lam=-10.08, only 22 orders above the
+    // Float64 floor), and a 0/0 ratio then yields NaN and a false
+    // contradiction. The log sum cannot underflow; the product is
+    // exp(pref[i]-pref[s]), which is 0 only when genuinely negligible.
+    // A zero factor (EMPTY cell) contributes log 0 = 0, and the product is
+    // only ever taken over a range with no EMPTY cell (noEmpty guard), so
+    // the difference is the exact log-product over that range.
+    bpPrefLogAF[c + 1] = bpPrefLogAF[c] + (bpAF[c] > 0 ? Math.log(bpAF[c]) : 0);
     bpPrefAE[c + 1] = bpPrefAE[c] * bpAE[c];
   }
   bpSuffAE[L] = 1;
@@ -608,7 +639,7 @@ function lineMessages(
       let v = bpFwd[base + i - 1] * bpAE[i - 1];
       const s = i - len;
       if (s >= 0 && bpEmptyFixed[i] - bpEmptyFixed[s] === 0) {
-        const prod = bpPrefAF[i] / bpPrefAF[s];
+        const prod = Math.exp(bpPrefLogAF[i] - bpPrefLogAF[s]);
         if (j === 1) v += bpFwd[s] * prod;
         else if (s >= 1) v += bpFwd[prev + s - 1] * bpAE[s - 1] * prod;
       }
@@ -630,7 +661,7 @@ function lineMessages(
       let v = bpBwd[base + i + 1] * bpAE[i];
       const e = i + len;
       if (e <= L && bpEmptyFixed[e] - bpEmptyFixed[i] === 0) {
-        const prod = bpPrefAF[e] / bpPrefAF[i];
+        const prod = Math.exp(bpPrefLogAF[e] - bpPrefLogAF[i]);
         if (j === k - 1) v += prod * bpBwd[k * bs + e];
         else if (e < L) v += prod * bpAE[e] * bpBwd[next + e + 1];
       }
@@ -662,62 +693,94 @@ function lineMessages(
   return true;
 }
 
-/** One BP sweep: all rows, then all columns. Returns false on contradiction. */
+/**
+ * One BP sweep: rows then columns, or columns then rows when colFirst.
+ * Fractional BP: the update is damp*old + (1-damp)*(rho*extrinsic), so
+ * rho<1 damps the 4-cycle echo that saturates wrong cells at |belief|=20.
+ * Both the clamped message (belief, gamma) and the raw unclamped message
+ * (rawBelief, ranking) are kept: the raw extrinsic breaks the 500-way
+ * |belief|=20 clamp tie by true confidence. Returns false on contradiction.
+ */
 function bpIterate(
   puzzle: Puzzle,
   grid: Int8Array,
   msgR2C: Float64Array,
   msgC2R: Float64Array,
+  rawR2C: Float64Array,
+  rawC2R: Float64Array,
   belief: Float64Array,
+  rawBelief: Float64Array,
   damp: number,
+  rho: number,
   gamma: number,
+  colFirst: boolean,
 ): { ok: boolean; work: number } {
   const W = puzzle.width;
   const H = puzzle.height;
   let work = 0;
-  for (let y = 0; y < H; y++) {
-    let unk = 0;
-    for (let x = 0; x < W; x++) if (grid[y * W + x] === UNKNOWN) unk++;
-    if (unk === 0) continue;
-    for (let x = 0; x < W; x++) {
-      bpLineBuf[x] = grid[y * W + x];
-      bpLamBuf[x] = msgC2R[y * W + x];
-      bpBelBuf[x] = belief[y * W + x];
-    }
-    if (!lineMessages(bpLineBuf.subarray(0, W), puzzle.rows[y], bpLamBuf, gamma, bpBelBuf, bpOutBuf)) {
-      return { ok: false, work };
-    }
-    work += BP_WORK_PER_LINE;
-    for (let x = 0; x < W; x++) {
-      if (grid[y * W + x] !== UNKNOWN) continue;
-      let m = damp * msgR2C[y * W + x] + (1 - damp) * bpOutBuf[x];
-      if (m > BP_MSG_CLAMP) m = BP_MSG_CLAMP;
-      else if (m < -BP_MSG_CLAMP) m = -BP_MSG_CLAMP;
-      msgR2C[y * W + x] = m;
-    }
-  }
-  for (let x = 0; x < W; x++) {
-    let unk = 0;
-    for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) unk++;
-    if (unk === 0) continue;
+  const sweepRows = (): boolean => {
     for (let y = 0; y < H; y++) {
-      bpLineBuf[y] = grid[y * W + x];
-      bpLamBuf[y] = msgR2C[y * W + x];
-      bpBelBuf[y] = belief[y * W + x];
+      let unk = 0;
+      for (let x = 0; x < W; x++) if (grid[y * W + x] === UNKNOWN) unk++;
+      if (unk === 0) continue;
+      for (let x = 0; x < W; x++) {
+        bpLineBuf[x] = grid[y * W + x];
+        bpLamBuf[x] = msgC2R[y * W + x];
+        bpBelBuf[x] = belief[y * W + x];
+      }
+      if (!lineMessages(bpLineBuf.subarray(0, W), puzzle.rows[y], bpLamBuf, gamma, bpBelBuf, bpOutBuf)) {
+        return false;
+      }
+      work += BP_WORK_PER_LINE;
+      for (let x = 0; x < W; x++) {
+        if (grid[y * W + x] !== UNKNOWN) continue;
+        const raw = damp * msgR2C[y * W + x] + (1 - damp) * (rho * bpOutBuf[x]);
+        rawR2C[y * W + x] = raw;
+        let m = raw;
+        if (m > BP_MSG_CLAMP) m = BP_MSG_CLAMP;
+        else if (m < -BP_MSG_CLAMP) m = -BP_MSG_CLAMP;
+        msgR2C[y * W + x] = m;
+      }
     }
-    if (!lineMessages(bpLineBuf.subarray(0, H), puzzle.cols[x], bpLamBuf, gamma, bpBelBuf, bpOutBuf)) {
-      return { ok: false, work };
+    return true;
+  };
+  const sweepCols = (): boolean => {
+    for (let x = 0; x < W; x++) {
+      let unk = 0;
+      for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) unk++;
+      if (unk === 0) continue;
+      for (let y = 0; y < H; y++) {
+        bpLineBuf[y] = grid[y * W + x];
+        bpLamBuf[y] = msgR2C[y * W + x];
+        bpBelBuf[y] = belief[y * W + x];
+      }
+      if (!lineMessages(bpLineBuf.subarray(0, H), puzzle.cols[x], bpLamBuf, gamma, bpBelBuf, bpOutBuf)) {
+        return false;
+      }
+      work += BP_WORK_PER_LINE;
+      for (let y = 0; y < H; y++) {
+        if (grid[y * W + x] !== UNKNOWN) continue;
+        const raw = damp * msgC2R[y * W + x] + (1 - damp) * (rho * bpOutBuf[y]);
+        rawC2R[y * W + x] = raw;
+        let m = raw;
+        if (m > BP_MSG_CLAMP) m = BP_MSG_CLAMP;
+        else if (m < -BP_MSG_CLAMP) m = -BP_MSG_CLAMP;
+        msgC2R[y * W + x] = m;
+      }
     }
-    work += BP_WORK_PER_LINE;
-    for (let y = 0; y < H; y++) {
-      if (grid[y * W + x] !== UNKNOWN) continue;
-      let m = damp * msgC2R[y * W + x] + (1 - damp) * bpOutBuf[y];
-      if (m > BP_MSG_CLAMP) m = BP_MSG_CLAMP;
-      else if (m < -BP_MSG_CLAMP) m = -BP_MSG_CLAMP;
-      msgC2R[y * W + x] = m;
-    }
+    return true;
+  };
+  if (colFirst) {
+    if (!sweepCols()) return { ok: false, work };
+    if (!sweepRows()) return { ok: false, work };
+  } else {
+    if (!sweepRows()) return { ok: false, work };
+    if (!sweepCols()) return { ok: false, work };
   }
-  for (let i = 0; i < grid.length; i++) belief[i] = msgR2C[i] + msgC2R[i];
+  for (let i = 0; i < grid.length; i++) {
+    belief[i] = msgR2C[i] + msgC2R[i];
+    rawBelief[i] = rawR2C[i] + rawC2R[i];
+  }
   return { ok: true, work };
 }
 
@@ -731,64 +794,140 @@ function countUnknown(grid: Int8Array): number {
  * BP + iterative Top-K decimation on a stuck grid. Works on a copy; the
  * input grid is never mutated. A schedule that contradicts or runs out of
  * budget returns 'stuck'/'contradiction' so the caller can try the next one.
+ * Ranking uses the raw (unclamped) extrinsic belief, which breaks the
+ * 500-way |belief|=20 clamp tie by true confidence; a bulk batch takes at
+ * most one cell per row and column when the schedule spreads, so correlated
+ * commits do not pile into the same rows.
  */
 function bpDecimate(
   puzzle: Puzzle,
   gridIn: Int8Array,
   budget: number,
   schedule: BpSchedule,
-): { status: 'solved' | 'stuck' | 'contradiction'; grid: Int8Array; work: number; unknown: number; belief: Float64Array } {
+): { status: 'solved' | 'stuck' | 'contradiction'; grid: Int8Array; work: number; unknown: number; belief: Float64Array; rawBelief: Float64Array; earlyHandoff: boolean } {
   const W = puzzle.width;
   const H = puzzle.height;
   const N = W * H;
   const grid = gridIn.slice();
   const msgR2C = new Float64Array(N);
   const msgC2R = new Float64Array(N);
+  const rawR2C = new Float64Array(N);
+  const rawC2R = new Float64Array(N);
   const belief = new Float64Array(N);
+  const rawBelief = new Float64Array(N);
+  // Deterministic initial noise breaks symmetry between schedules; the
+  // same (seed, cell) always yields the same offset.
+  if (schedule.initNoise > 0) {
+    for (let i = 0; i < N; i++) {
+      msgR2C[i] = (hash01(schedule.seed, i) * 2 - 1) * schedule.initNoise;
+      msgC2R[i] = (hash01(schedule.seed, i + 1000003) * 2 - 1) * schedule.initNoise;
+      rawR2C[i] = msgR2C[i];
+      rawC2R[i] = msgC2R[i];
+    }
+  }
   let work = 0;
   let totalIter = 0;
   const gammaFor = (): number => (totalIter >= 25 ? schedule.gamma : 0);
-  for (let it = 0; it < BP_WARMUP_ITERS; it++) {
-    const r = bpIterate(puzzle, grid, msgR2C, msgC2R, belief, schedule.damp, gammaFor());
-    work += r.work;
+  // Fractional BP factor, ramped rho0 -> rho1 across the warmup so the
+  // echo is damped early and convergence is fast late.
+  const rhoFor = (): number => {
+    const t = totalIter >= BP_WARMUP_ITERS ? 1 : totalIter / BP_WARMUP_ITERS;
+    return schedule.rho0 + (schedule.rho1 - schedule.rho0) * t;
+  };
+  const iterate = (): { ok: boolean; work: number } => {
+    const r = bpIterate(puzzle, grid, msgR2C, msgC2R, rawR2C, rawC2R, belief, rawBelief, schedule.damp, rhoFor(), gammaFor(), schedule.colFirst);
     totalIter++;
-    if (!r.ok) return { status: 'contradiction', grid, work, unknown: countUnknown(grid), belief };
-    if (work > budget) return { status: 'stuck', grid, work, unknown: countUnknown(grid), belief };
+    return r;
+  };
+  const ret = (status: 'solved' | 'stuck' | 'contradiction', earlyHandoff = false) => ({
+    status, grid, work, unknown: countUnknown(grid), belief, rawBelief, earlyHandoff,
+  });
+  for (let it = 0; it < BP_WARMUP_ITERS; it++) {
+    const r = iterate();
+    work += r.work;
+    if (!r.ok) return ret('contradiction');
+    if (work > budget) return ret('stuck');
   }
   for (let round = 0; round < 200; round++) {
-    if (work > budget) return { status: 'stuck', grid, work, unknown: countUnknown(grid), belief };
+    if (work > budget) return ret('stuck');
     const unk = countUnknown(grid);
     if (unk === 0) {
-      return { status: verify(puzzle, grid) ? 'solved' : 'contradiction', grid, work, unknown: 0, belief };
+      return ret(verify(puzzle, grid) ? 'solved' : 'contradiction');
     }
-    if (unk <= BP_RESIDUAL_MAX) return { status: 'stuck', grid, work, unknown: unk, belief };
+    if (unk <= BP_RESIDUAL_MAX) return ret('stuck');
+    // Free verify: the rounded belief is a complete candidate grid, and
+    // verify is O(W*H) with no DP. A round whose belief already rounds to
+    // a valid solution ends the decimation at once.
+    {
+      const cand = grid.slice();
+      for (let i = 0; i < N; i++) if (cand[i] === UNKNOWN) cand[i] = rawBelief[i] >= 0 ? FILLED : EMPTY;
+      if (verify(puzzle, cand)) {
+        grid.set(cand);
+        return ret('solved');
+      }
+    }
     const idx: number[] = [];
     for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) idx.push(i);
-    // Most confident first; index breaks ties, so the order is deterministic.
+    // Most confident first by raw extrinsic; a small deterministic jitter
+    // (per schedule) perturbs near-ties so restarts order cells
+    // differently; the cell index breaks what is left, so it is
+    // deterministic.
+    const rankKey = (i: number): number =>
+      Math.abs(rawBelief[i]) + (schedule.jitter > 0 ? schedule.jitter * hash01(schedule.seed, i) : 0);
     idx.sort((a, b) => {
-      const d = Math.abs(belief[b]) - Math.abs(belief[a]);
+      const d = rankKey(b) - rankKey(a);
       return d !== 0 ? d : a - b;
     });
-    // Commit cells with |belief| >= 10 in bulk: measured accuracy vs the
-    // planted solution is 100% there (0 wrong / 4137), so those commits
-    // cannot poison the puzzle. Below 10, accuracy falls off fast (6-10:
-    // 99.5%, 3-6: 86%, <3: ~60%), so only take the single most confident
+    // Commit cells at or above the schedule's raw threshold in bulk. Below
+    // it, accuracy falls off fast, so only take the single most confident
     // cell and let propagation + the contradiction fallback vet it.
     let K = 0;
-    while (K < idx.length && Math.abs(belief[idx[K]]) >= BP_CONF_THRESHOLD) K++;
-    if (K === 0) K = 1;
+    while (K < idx.length && Math.abs(rawBelief[idx[K]]) >= schedule.thresh) K++;
     if (K > schedule.batchCap) K = schedule.batchCap;
+    if (K === 0) {
+      // Nothing is confident enough. Hand a small enough residual to
+      // probe+DFS instead of forcing a poisoned commit; a large residual
+      // still takes the single most confident cell (it may be right, and
+      // the attempt fallback vets it).
+      if (unk <= 600) return ret('stuck', true);
+      K = 1;
+    }
+    // Bulk batch: at most one cell per row and one per column when the
+    // schedule spreads, so the batch does not pile correlated commits into
+    // the same rows. A single-cell batch needs no spreading.
+    let batch: number[];
+    if (schedule.spread && K > 1) {
+      const usedRow = new Uint8Array(H);
+      const usedCol = new Uint8Array(W);
+      batch = [];
+      for (let t = 0; t < K && batch.length < K; t++) {
+        const cell = idx[t];
+        const y = (cell / W) | 0;
+        const x = cell % W;
+        if (usedRow[y] || usedCol[x]) continue;
+        usedRow[y] = 1;
+        usedCol[x] = 1;
+        batch.push(cell);
+      }
+      if (batch.length === 0) batch = [idx[0]];
+    } else {
+      batch = idx.slice(0, K);
+    }
+    const effK = batch.length;
     const base = grid.slice();
     let committed = false;
     for (let attempt = 0; attempt < 3 && !committed; attempt++) {
+      // attempt 1 repeats attempt 0 exactly when the batch is a single
+      // cell (take 1, no flip), so skip it.
+      if (attempt === 1 && effK === 1) continue;
       grid.set(base);
-      const take = attempt === 0 ? K : 1;
+      const take = attempt === 0 ? effK : 1;
       const flip = attempt === 2;
       const dr = new Uint8Array(H);
       const dc = new Uint8Array(W);
       for (let t = 0; t < take; t++) {
-        const cell = idx[t];
-        let v = belief[cell] >= 0 ? FILLED : EMPTY;
+        const cell = batch[t];
+        let v = rawBelief[cell] >= 0 ? FILLED : EMPTY;
         if (flip) v = v === FILLED ? EMPTY : FILLED;
         grid[cell] = v;
         dr[(cell / W) | 0] = 1;
@@ -796,23 +935,25 @@ function bpDecimate(
       }
       const r = propagate(puzzle, grid, budget - work, dr, dc);
       work += r.work;
-      if (r.status === 'solved') return { status: 'solved', grid, work, unknown: 0, belief };
+      if (r.status === 'solved') return ret('solved');
       if (r.status === 'contradiction') {
-        if (attempt === 2) return { status: 'contradiction', grid, work, unknown: countUnknown(grid), belief };
+        if (attempt === 2) return ret('contradiction');
         continue;
       }
       committed = true;
     }
-    if (!committed) return { status: 'contradiction', grid, work, unknown: countUnknown(grid), belief };
-    for (let it = 0; it < BP_REFRESH_ITERS; it++) {
-      const r = bpIterate(puzzle, grid, msgR2C, msgC2R, belief, schedule.damp, gammaFor());
+    if (!committed) return ret('contradiction');
+    // Adaptive refresh: a single-cell commit barely moves the belief, so
+    // 2 refresh sweeps are enough there; a bulk batch keeps 3.
+    const refreshIters = effK === 1 ? 2 : BP_REFRESH_ITERS;
+    for (let it = 0; it < refreshIters; it++) {
+      const r = iterate();
       work += r.work;
-      totalIter++;
-      if (!r.ok) return { status: 'contradiction', grid, work, unknown: countUnknown(grid), belief };
-      if (work > budget) return { status: 'stuck', grid, work, unknown: countUnknown(grid), belief };
+      if (!r.ok) return ret('contradiction');
+      if (work > budget) return ret('stuck');
     }
   }
-  return { status: 'stuck', grid, work, unknown: countUnknown(grid), belief };
+  return ret('stuck');
 }
 
 /**
@@ -866,8 +1007,10 @@ function bpGuidedDfs(
 /**
  * One BP schedule: decimate, then probe the residual and DFS on it.
  * `decimateCap` bounds the decimation; `probeBudget` is the total work
- * available for the residual probe + DFS (the probe may use it all, DFS
- * gets at most half of what is left after the probe). Returns the solved
+ * available for the residual probe + DFS. The residual work is capped per
+ * schedule (at most 60k, 30k each for probe and DFS) so one schedule
+ * cannot starve the rest, and a non-positive remainder ends the schedule
+ * instead of handing a negative budget to probe/DFS. Returns the solved
  * grid, or the input grid unchanged when this schedule does not solve.
  */
 function bpOneSchedule(
@@ -882,24 +1025,20 @@ function bpOneSchedule(
   work += res.work;
   if (res.status === 'solved') return { grid: res.grid, solved: true, work };
   if (res.status === 'contradiction') return { grid, solved: false, work };
-  if (res.unknown > 0 && res.unknown <= BP_RESIDUAL_MAX) {
-    // Probe the residual first: on ~150 ambiguous cells it is cheap and
-    // far stronger than branching (it tries every cell both ways), while
-    // a full-grid probe on the whole puzzle is what burned the budget.
+  // Probe/DFS the residual when decimation stopped at a small residual
+  // (<= BP_RESIDUAL_MAX) or on an early handoff (K===0, unk<=600).
+  if (res.unknown > 0 && (res.unknown <= BP_RESIDUAL_MAX || res.earlyHandoff)) {
     const pg = res.grid.slice();
-    // The probe gets at most half the remaining budget: the other half is
-    // reserved for the DFS and for the next restart schedule (T3 round 2,
-    // fix 3). A residual probe costs ~15k work, so the cap does not bind
-    // in the normal case; it only stops a runaway probe from starving
-    // the restart.
-    const pr = probe(puzzle, pg, Math.floor((probeBudget - work) / 2));
+    const rem = probeBudget - work;
+    if (rem <= 0) return { grid, solved: false, work };
+    const resCap = Math.min(60000, Math.floor(rem / 2));
+    const probeCap = Math.floor(resCap / 2);
+    const dfsCap = resCap - probeCap;
+    const pr = probe(puzzle, pg, probeCap);
     work += pr.work;
     if (pr.status === 'solved') return { grid: pg, solved: true, work };
     if (pr.status === 'contradiction') return { grid, solved: false, work };
-    // DFS gets at most half the remaining budget: a failed DFS must not
-    // starve the other restart schedules.
-    const dfsBudget = Math.floor((probeBudget - work) / 2);
-    const d = bpGuidedDfs(puzzle, pg, dfsBudget, res.belief, 0);
+    const d = bpGuidedDfs(puzzle, pg, dfsCap, res.rawBelief, 0);
     work += d.work;
     if (d.solution) return { grid: d.solution, solved: true, work };
   }
@@ -945,26 +1084,32 @@ function solvePuzzle(puzzle: Puzzle, budget: number): { grid: Int8Array; solved:
     return { grid, solved: false, work };
   }
   if (cells <= 2600) {
-    // Medium: BP first (T3 round 2). BP right after propagation solves
-    // set2/i005 in 20,140 work and set3/i006 in 20,636, inside the 120k
-    // budget; probe+DFS first burns the whole budget before BP ever runs.
-    // One schedule (the default, damp 0.5) with a 30k cap covers the
-    // measured solves (~19k to reach the residual + ~1k probe/DFS) and
-    // leaves 90k for probe+DFS, which is enough for the heaviest
-    // probe+DFS medium solves measured (practice i005 72,895, set6 i006
-    // 68,614). A full 4-schedule BP retry runs on whatever is left.
-    const bpCap = 30000;
-    const b0 = bpOneSchedule(puzzle, grid, bpCap, bpCap, BP_SCHEDULES[0]);
+    // Medium: two BP schedules first (T3 round 3). Each gets decCap=45k
+    // and a 30k residual budget; the 30k cliff that killed set8/i005
+    // (it needs ~31k of BP work) is gone, and the second schedule is a
+    // different rest point instead of a repeat. Probe+DFS afterwards is
+    // capped at 80k combined so the remaining BP schedules stay
+    // reachable (an uncapped DFS used to eat the whole budget and leave
+    // solveWithBp dead code). Total medium budget ~200k.
+    const b0 = bpOneSchedule(puzzle, grid, 45000, 30000, BP_SCHEDULES[0]);
     work += b0.work;
     if (b0.solved) return { grid: b0.grid, solved: true, work };
     if (work >= budget) return { grid, solved: false, work };
-    const rp = probe(puzzle, grid, budget - work);
+    const b1 = bpOneSchedule(puzzle, grid, 45000, 30000, BP_SCHEDULES[1]);
+    work += b1.work;
+    if (b1.solved) return { grid: b1.grid, solved: true, work };
+    if (work >= budget) return { grid, solved: false, work };
+    const pdBudget = Math.min(80000, budget - work);
+    const rp = probe(puzzle, grid, pdBudget);
     work += rp.work;
     if (rp.status === 'solved') return { grid, solved: true, work };
     if (rp.status === 'contradiction') return { grid, solved: false, work };
-    const res = dfs(puzzle, grid, budget - work, 0);
-    work += res.work;
-    if (res.solution) return { grid: res.solution, solved: true, work };
+    const dfsCap = Math.min(80000 - rp.work, budget - work);
+    if (dfsCap > 0) {
+      const res = dfs(puzzle, grid, dfsCap, 0);
+      work += res.work;
+      if (res.solution) return { grid: res.solution, solved: true, work };
+    }
     if (work >= budget) return { grid, solved: false, work };
     const b = solveWithBp(puzzle, grid, budget - work);
     work += b.work;
@@ -991,14 +1136,15 @@ function solvePuzzle(puzzle: Puzzle, budget: number): { grid: Int8Array; solved:
 // ---------------------------------------------------------------------------
 
 // Work budget (line solves) for one puzzle, by its cell count. Calibrated on
-// the practice set and three drawn sets: medium puzzles solve inside 120k,
+// the practice set and three drawn sets: medium puzzles solve inside 200k
+// (two BP schedules first, then capped probe+DFS, then the BP retry),
 // large ones fail at 80k and at 2M alike, so a larger budget there only burns
 // wall clock. The work count (not the clock) is what decides, so two runs
 // agree byte for byte.
 function budgetFor(puzzle: Puzzle): number {
   const cells = puzzle.width * puzzle.height;
   if (cells <= 1000) return 5000;
-  if (cells <= 2600) return 120000;
+  if (cells <= 2600) return 200000;
   // Large puzzles now have a real solver (BP + decimation), so they get a
   // real budget: one BP sweep over a 70x70 costs 140 lines x 4 work, and a
   // solve is a few hundred sweeps. Calibrated against wall time below.
@@ -1017,10 +1163,33 @@ const grids: Int8Array[] = puzzles.map((p) => new Int8Array(p.puzzle.width * p.p
 const solved: boolean[] = puzzles.map(() => false);
 let totalWork = 0;
 
+// Set-level work pool (T3 round 3): small and medium puzzles settle far
+// under budget, so their leftover work rolls over to the large puzzles
+// that need it instead of being thrown away. Each large puzzle gets its
+// base budget plus an equal share of the remaining pool, capped at 1M
+// per puzzle; the pool shrinks by the work actually spent, so the total
+// stays bounded and deterministic.
+const SET_BUDGET = 2200000;
+let pool = SET_BUDGET;
+
 for (let i = 0; i < puzzles.length; i++) {
-  const budget = budgetFor(puzzles[i].puzzle);
+  const base = budgetFor(puzzles[i].puzzle);
+  const cells = puzzles[i].puzzle.width * puzzles[i].puzzle.height;
+  let budget = base;
+  if (cells > 2600) {
+    const remainingLarge = puzzles.slice(i).filter((p) => p.puzzle.width * p.puzzle.height > 2600).length;
+    const extra = remainingLarge > 0 ? Math.floor(pool / remainingLarge) : 0;
+    // Cap 700k: the deepest measured solve needs 544k, and no solve has
+    // needed more; a higher cap only burns wall time on puzzles that fail
+    // anyway (the worst set drops from ~26s toward ~18s).
+    budget = Math.min(700000, base + extra);
+  }
+  if (budget > pool && pool > 0) budget = pool;
+  if (budget < 0) budget = 0;
   const res = solvePuzzle(puzzles[i].puzzle, budget);
   totalWork += res.work;
+  pool -= res.work;
+  if (pool < 0) pool = 0;
   grids[i] = res.grid;
   if (res.solved) solved[i] = true;
   process.stderr.write(`${puzzles[i].id} ${res.solved ? 'solved' : 'unsolved'} work=${res.work} budget=${budget}\n`);
